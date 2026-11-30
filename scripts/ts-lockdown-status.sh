@@ -15,6 +15,7 @@
 TS_IF="tailscale0"
 NAT_CHAIN="ts_lockdown_nat"
 FWD_CHAIN="ts_lockdown_fwd"
+DNS_CHAIN="ts_lockdown_dns"
 STATE_FILE="/tmp/ts-lockdown.state"
 DNS_DROPIN="/tmp/dnsmasq.d/ts-lockdown.conf"
 IPT="iptables -w 5"
@@ -30,11 +31,13 @@ if [ "$enabled" = "1" ] && [ -n "$exit_node_ip" ]; then desired="lockdown"; else
 
 # ---- WAN egress devices (mirror of the include) ----
 wan_devs=""
-for net in wan wwan tethering secondwan; do
-    d="$(ubus call network.interface.$net status 2>/dev/null | jsonfilter -e '@.l3_device' 2>/dev/null)"
-    [ -n "$d" ] && [ "$d" != "$TS_IF" ] && wan_devs="$wan_devs $d"
-done
-for d in $(ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") print $(i+1)}'); do
+for d in $(
+    for net in wan wwan tethering secondwan; do
+        ubus call "network.interface.$net" status 2>/dev/null | jsonfilter -e '@.l3_device' 2>/dev/null
+    done
+    { ip -4 route show default; ip -6 route show default; } 2>/dev/null |
+        awk '{for(i=1;i<=NF;i++) if($i=="dev") print $(i+1)}'
+); do
     [ "$d" = "$TS_IF" ] && continue
     case " $wan_devs " in *" $d "*) ;; *) wan_devs="$wan_devs $d" ;; esac
 done
@@ -56,6 +59,29 @@ for d in $wan_devs; do
 done
 unsealed="$(echo "$unsealed" | sed 's/^ *//;s/ *$//')"
 
+dns_guard_healthy() {
+    rules=$("$1" -w 5 -S OUTPUT) || return 1
+    if [ "$desired" = "normal" ]; then
+        ! printf '%s\n' "$rules" | grep -Fxq -- "-A OUTPUT -j $DNS_CHAIN" &&
+            ! "$1" -w 5 -S "$DNS_CHAIN" >/dev/null 2>&1
+        return
+    fi
+    [ "$(printf '%s\n' "$rules" | sed -n '2p')" = "-A OUTPUT -j $DNS_CHAIN" ] || return 1
+    [ "$(printf '%s\n' "$rules" | grep -Fxc -- "-A OUTPUT -j $DNS_CHAIN")" -eq 1 ] || return 1
+    rules=$("$1" -w 5 -S "$DNS_CHAIN" 2>/dev/null) || return 1
+    expected=0
+    for dev in $wan_devs; do
+        expected=$((expected + 2))
+        for proto in udp tcp; do
+            "$1" -w 5 -C "$DNS_CHAIN" -o "$dev" -p "$proto" --dport 53 -j DROP 2>/dev/null || return 1
+        done
+    done
+    [ "$(printf '%s\n' "$rules" | grep -c '^-A ')" -eq "$expected" ]
+}
+
+dns_guard4=0; dns_guard_healthy iptables && dns_guard4=1
+dns_guard6=0; dns_guard_healthy ip6tables && dns_guard6=1
+
 # DNS drop-in must be LOADED by the running dnsmasq, not merely present on disk:
 # an opkg dnsmasq upgrade can replace the init and stop loading our conf-dir,
 # silently dropping DNS back to the local WAN resolver (a leak that still looks
@@ -71,6 +97,8 @@ fi
 # ---- compute drift ----
 drift=""
 add_drift() { drift="${drift:+$drift; }$1"; }
+[ "$dns_guard4" = 1 ] || add_drift "IPv4 WAN DNS guard inconsistent with $desired"
+[ "$dns_guard6" = 1 ] || add_drift "IPv6 WAN DNS guard inconsistent with $desired"
 if [ "$desired" = "normal" ]; then
     { [ "$nat_jumps" -eq 0 ] && [ "$fwd4_jumps" -eq 0 ] && [ "$fwd6_jumps" -eq 0 ]; } \
         || add_drift "lockdown rules present but desired=normal"
@@ -117,9 +145,12 @@ if [ "$desired" = "lockdown" ]; then
     else
         markif 0 "WAN present but UNSEALED: $unsealed"
     fi
+    markif "$dns_guard4" "IPv4 WAN DNS guard"
+    markif "$dns_guard6" "IPv6 WAN DNS guard"
     markif "$dns_loaded" "DNS drop-in loaded by dnsmasq"
 else
-    if [ "$nat_jumps" -eq 0 ] && [ "$fwd4_jumps" -eq 0 ] && [ "$fwd6_jumps" -eq 0 ]; then
+    if [ "$nat_jumps" -eq 0 ] && [ "$fwd4_jumps" -eq 0 ] && [ "$fwd6_jumps" -eq 0 ] &&
+        [ "$dns_guard4" = 1 ] && [ "$dns_guard6" = 1 ]; then
         markif 1 "no lockdown rules present (normal mode)"
     else
         markif 0 "stray lockdown rules present"

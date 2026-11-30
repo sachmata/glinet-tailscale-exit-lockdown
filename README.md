@@ -30,8 +30,9 @@ In **LOCKDOWN** (Tailscale enabled **and** an exit node selected):
 - **Masquerade** — SNAT LAN traffic into `tailscale0` so forwarding through the exit node works.
 - **Fail-closed kill switch** — REJECT forwarded client traffic out the WAN (IPv4 **and** IPv6).
   If the exit node is unreachable, clients lose internet rather than leaking out the local WAN.
-- **DNS through the tunnel** — force `dnsmasq` to public resolvers (`1.1.1.1`/`8.8.8.8`) and route
-  those queries through the exit node, so DNS does not leak to the local upstream resolver.
+- **DNS through the tunnel** — configure `dnsmasq` with public resolvers (`1.1.1.1`/`8.8.8.8`) and
+  route their queries through the exit node. Drop router-originated TCP and UDP port 53 on WAN
+  devices, including queries to any additional resolvers in the GL.iNet configuration.
 
 In **NORMAL** (Tailscale off, or no exit node): all of the above is cleanly removed.
 
@@ -44,7 +45,7 @@ A single reconcile script, `/etc/firewall.ts-lockdown.sh`, registered as a firew
 each run it reads `tailscale.settings`, derives **every** WAN egress device at runtime (all of
 `wan`/`wwan`/`tethering`/`secondwan` plus every current default-route device — works in wired,
 WISP/repeater, and multi-WAN setups), and converges the ruleset to the desired state using its own
-iptables chains (`ts_lockdown_nat`, `ts_lockdown_fwd`). It is:
+iptables chains (`ts_lockdown_nat`, `ts_lockdown_fwd`, `ts_lockdown_dns`). It is:
 
 - **Concurrency-safe** — boot fires several overlapping firewall reloads; the script uses
   `iptables -w`, serializes itself with `flock`, and removes duplicate jumps so state always
@@ -190,8 +191,8 @@ ssh root@192.168.8.1 'ts-lockdown-status'        # human-readable report + verdi
 ssh root@192.168.8.1 'ts-lockdown-status --check; echo $?'   # 0 = healthy, 1 = drift
 ```
 
-It reports desired vs actual state, the derived WAN device(s), per-device seal status (v4+v6),
-jump counts, whether the cron backstop is installed, and a final `healthy` / `DRIFT` verdict. The
+It reports desired vs actual state, the derived WAN device(s), forwarding and DNS guard status
+(IPv4 and IPv6), jump counts, and a final `healthy` / `DRIFT` verdict. The
 cron backstop runs `--check` every 2 minutes and reconciles only on drift.
 
 **Egress/DNS test** — `scripts/ts-testclient.sh` creates a throwaway network-namespace LAN client
@@ -204,8 +205,11 @@ ssh root@192.168.8.1 '/tmp/ts-testclient.sh up; /tmp/ts-testclient.sh run curl -
 ssh root@192.168.8.1 '/tmp/ts-testclient.sh down'
 ```
 
-To test fail-closed: stop `tailscaled` and confirm the client's traffic is blocked (not falling
-back to the local WAN IP).
+To test fail-closed, keep the exit node selected in GL.iNet and run `tailscale down` on the router
+with the WAN connected. From a LAN client, verify that a direct internet connection and an
+uncached DNS lookup both fail. Use `tcpdump -ni <wan-device> 'dst port 53'` on the router to
+confirm that the test DNS query never appears on the WAN. Run `tailscale up` to restore
+connectivity and verify the exit node's public IP again.
 
 ## Uninstall
 
@@ -267,17 +271,18 @@ needed.
 - **`opkg upgrade` can silently break DNS forcing.** Upgrading the `dnsmasq`/`dnsmasq-full`
   package replaces `/etc/init.d/dnsmasq` — not a conffile, so it is overwritten with no prompt
   (your `/etc/config/dhcp` is preserved as `*-opkg`). A stock init loads only the per-instance
-  conf-dir and stops reading the lockdown DNS drop-in, so DNS leaks to the local WAN resolver
-  while the file still looks "present." Mitigated: the installer pins dnsmasq's `confdir` via UCI
+  conf-dir and stops reading the lockdown DNS drop-in, so DNS can stop working while the file
+  still looks "present." The installer pins dnsmasq's `confdir` via UCI
   and the include self-heals it. Still, after any base-package upgrade, run `ts-lockdown-status`
   and confirm `DNS drop-in loaded by dnsmasq` before relying on it. (In general, avoid `opkg
   upgrade` of base packages on GL firmware — it overwrites vendor-customized non-conffiles.)
 
 ## Security notes
 
-- The kill switch only touches the **FORWARD** path to the WAN — the router's own management plane
-  (SSH/LuCI on the LAN, which is INPUT) is never blocked, and the Tailscale underlay (OUTPUT) is
-  unaffected.
+- The forwarding kill switch applies to WAN-bound **FORWARD** traffic. The DNS guard covers
+  router-originated plaintext DNS on WAN-bound **OUTPUT** for TCP and UDP port 53. It leaves
+  LAN management accessible. The port 53 guard does not cover traffic from a local encrypted
+  DNS proxy.
 - IPv6 forwarded egress is REJECTed in lockdown (defense-in-depth); if you rely on client IPv6,
   review this.
 - DNS is forced to public resolvers routed through the tunnel. If you prefer your own resolver,

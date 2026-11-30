@@ -95,7 +95,7 @@ Actions in **LOCKDOWN**:
 2. **Kill switch (v4)** — in an owned iptables chain `ts_lockdown` (flushed and rebuilt each run),
    `REJECT` forwarded client traffic whose output device is **any derived WAN device** (see
    *Runtime WAN derivation* below — one REJECT per device). The router's own tunnel underlay uses
-   the OUTPUT chain and is unaffected; clients can only egress via `tailscale0`. Tunnel down → no
+   the OUTPUT chain; clients can only egress via `tailscale0`. Tunnel down → no
    route → blocked (fail-closed).
 3. **Kill switch (v6)** — equivalent `REJECT` in `ip6tables` for forwarded v6 out each derived WAN
    device (defensive; v6 currently inactive).
@@ -107,6 +107,12 @@ Actions in **LOCKDOWN**:
    exit node — only then does DNS both resolve and avoid the local-WAN leak. dnsmasq is reloaded
    when the effective config changes: a state transition, a drop-in **content** change (so editing
    `DNS_SERVERS` applies on the next reconcile without a toggle), or a `confdir` re-pin.
+
+   *WAN DNS guard:* `no-resolv` ignores resolv files. Explicit `server=` entries in the GL.iNet
+   configuration remain eligible and can use the WAN when the tunnel route is withdrawn.
+   `ts_lockdown_dns` drops locally generated TCP and UDP port 53 traffic on each derived WAN
+   device, for IPv4 and IPv6. It runs first in OUTPUT and is replaced in one transaction per
+   address family so an ordinary reconcile keeps the previous guard until the replacement is ready.
 
    *conf-dir pinning:* the drop-in lives in `/tmp/dnsmasq.d`, but a stock OpenWrt dnsmasq init only
    loads the per-instance `/tmp/dnsmasq.cfgXXXX.d` — a vendor (GL) init that historically loaded
@@ -125,7 +131,7 @@ Actions in **LOCKDOWN**:
 
 Actions in **NORMAL**:
 - Remove the `ts_lockdown` chain (v4 + v6).
-- Remove the DNS drop-in and restore normal resolution.
+- Remove the DNS guard and drop-in to restore normal resolution.
 - Leave GL's own zone/masq handling alone.
 
 Design properties:
@@ -220,8 +226,8 @@ Reconcile is also driven by:
   fallback. Fail-closed.
 - **Script error during reload:** the owned chain is flushed first; a partial run leaves at worst
   the safe REJECT in place (fail-closed), never an open leak.
-- **dnsmasq drop-in present but exit node down:** DNS to `1.1.1.1`/`8.8.8.8` fails (tunnel down) —
-  consistent with the kill switch; no fallback to `10.0.0.1`.
+- **Exit node disconnected:** the WAN OUTPUT guard drops plaintext DNS, including queries sent
+  to explicitly configured upstream resolvers.
 - **Missed reconcile trigger (drift):** if a WAN comes up via a path that fires neither a firewall
   reload nor an `iface` hotplug event, the cron backstop detects the unsealed state within 2 min
   (`ts-lockdown-status --check` → exit 1) and re-runs the include. Worst-case exposure is bounded
@@ -237,8 +243,10 @@ Reconcile is also driven by:
 4. **Toggle:** switch exit node off→on→off several times → masq + kill switch re-apply
    automatically each cycle; confirm via `iptables -S` and `uci show firewall.tailscale0`.
 5. **Reboot:** reboot router → lockdown re-establishes without intervention.
-6. **DNS leak:** while locked down, confirm DNS queries do not reach `10.0.0.1`
-   (e.g. tcpdump on `eth0` port 53 shows nothing; queries traverse the tunnel).
+6. **DNS leak:** keep the WAN connected and the exit node selected. With the tunnel down, ask
+   the router for a unique DNS name from a LAN client and confirm the request fails. Capture
+   WAN port 53 and verify that the test query is absent. Restore Tailscale and verify DNS
+   resolution through the exit node.
 
 ## Rollback
 

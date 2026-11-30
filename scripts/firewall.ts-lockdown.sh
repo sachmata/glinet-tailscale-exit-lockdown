@@ -9,6 +9,7 @@
 #   * MASQUERADE LAN traffic into the tunnel (tailscale0)
 #   * REJECT forwarded client traffic out any WAN device (v4+v6) => fail-closed
 #   * Force DNS via public resolvers, routed through the tunnel (no local-WAN leak)
+#   * Drop router-originated plaintext DNS on WAN devices (v4+v6).
 # NORMAL (otherwise): remove all of the above.
 #
 # Concurrency-safe: boot triggers several overlapping firewall reloads, so this
@@ -20,6 +21,7 @@
 TS_IF="tailscale0"
 NAT_CHAIN="ts_lockdown_nat"
 FWD_CHAIN="ts_lockdown_fwd"
+DNS_CHAIN="ts_lockdown_dns"
 STATE_FILE="/tmp/ts-lockdown.state"
 # dnsmasq reads *.conf from this dir. We pin it as the dnsmasq instance's
 # conf-dir via UCI (see ensure_dns_confdir) so the drop-in is honoured no matter
@@ -87,15 +89,41 @@ fi
 # egress device(s) -- robust to ubus interface status lagging at boot, or a WAN
 # that is not one of the names above. tailscale0 is never treated as WAN.
 wan_devs=""
-for net in wan wwan tethering secondwan; do
-    d="$(ubus call network.interface.$net status 2>/dev/null | jsonfilter -e '@.l3_device' 2>/dev/null)"
-    [ -n "$d" ] && [ "$d" != "$TS_IF" ] && wan_devs="$wan_devs $d"
-done
-for d in $(ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") print $(i+1)}'); do
+for d in $(
+    for net in wan wwan tethering secondwan; do
+        ubus call "network.interface.$net" status 2>/dev/null | jsonfilter -e '@.l3_device' 2>/dev/null
+    done
+    { ip -4 route show default; ip -6 route show default; } 2>/dev/null |
+        awk '{for(i=1;i<=NF;i++) if($i=="dev") print $(i+1)}'
+); do
     [ "$d" = "$TS_IF" ] && continue
     case " $wan_devs " in *" $d "*) ;; *) wan_devs="$wan_devs $d" ;; esac
 done
 [ "$desired" = "lockdown" ] && [ -z "$wan_devs" ] && log "WARNING: lockdown active but no WAN device resolved; kill switch cannot seal egress this run"
+
+dns_guard_apply() {
+    rules=$("$1" -w 10 -S OUTPUT) || return 1
+    jumps=$(printf '%s\n' "$rules" | grep -Fxc -- "-A OUTPUT -j $DNS_CHAIN")
+    # Replace the chain and its hook in one commit so a reconcile keeps the old guard until the new one is ready.
+    {
+        printf '*filter\n:%s - [0:0]\n-F %s\n' "$DNS_CHAIN" "$DNS_CHAIN"
+        while [ "$jumps" -gt 0 ]; do
+            printf -- '-D OUTPUT -j %s\n' "$DNS_CHAIN"
+            jumps=$((jumps - 1))
+        done
+        for dev in $wan_devs; do
+            printf -- '-A %s -o %s -p udp --dport 53 -j DROP\n' "$DNS_CHAIN" "$dev"
+            printf -- '-A %s -o %s -p tcp --dport 53 -j DROP\n' "$DNS_CHAIN" "$dev"
+        done
+        printf -- '-I OUTPUT 1 -j %s\nCOMMIT\n' "$DNS_CHAIN"
+    } | "${1}-restore" -w 10 --noflush
+}
+
+dns_guard_clear() {
+    while "$1" -w 10 -D OUTPUT -j "$DNS_CHAIN" 2>/dev/null; do :; done
+    "$1" -w 10 -F "$DNS_CHAIN" 2>/dev/null
+    "$1" -w 10 -X "$DNS_CHAIN" 2>/dev/null
+}
 
 # ---- teardown (idempotent; removes ALL duplicate jumps) ----
 fw_teardown() {
@@ -151,9 +179,16 @@ exec 9>"$LOCK_FILE"
 # The fallback below only triggers if 'exec 9>' itself failed to open the file.
 flock -x 9 || { log "could not acquire lock; skipping reconcile"; exit 0; }
 
+if [ "$desired" = "lockdown" ]; then
+    dns_guard_apply iptables || log "WARNING: could not install IPv4 WAN DNS guard"
+    dns_guard_apply ip6tables || log "WARNING: could not install IPv6 WAN DNS guard"
+fi
 fw_teardown
 if [ "$desired" = "lockdown" ]; then
     fw_build
+else
+    dns_guard_clear iptables
+    dns_guard_clear ip6tables
 fi
 
 prev="$(cat "$STATE_FILE" 2>/dev/null)"
