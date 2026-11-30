@@ -50,6 +50,11 @@ if [ "$(uci -q get 'dhcp.@dnsmasq[0].confdir')" = "/tmp/dnsmasq.d" ]; then
 fi
 
 # Tear down live chains (remove ALL jumps), then routes
+for tool in iptables ip6tables; do
+    while "$tool" -w 10 -D OUTPUT -j ts_lockdown_dns 2>/dev/null; do :; done
+    "$tool" -w 10 -F ts_lockdown_dns 2>/dev/null
+    "$tool" -w 10 -X ts_lockdown_dns 2>/dev/null
+done
 while $IPT -D FORWARD -j ts_lockdown_fwd 2>/dev/null; do :; done
 $IPT -F ts_lockdown_fwd 2>/dev/null; $IPT -X ts_lockdown_fwd 2>/dev/null
 while $IP6T -D FORWARD -j ts_lockdown_fwd 2>/dev/null; do :; done
